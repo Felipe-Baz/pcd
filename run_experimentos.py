@@ -5,6 +5,10 @@ Compila as versoes sequencial e OpenMP instrumentadas e executa:
   A) varredura de threads   (N fixo, escalonamento static)
   B) comparacao de escalonamentos (static/dynamic/guided, varios chunks)
   C) varredura do tamanho da matriz (seq, 1 thread e todos os threads)
+  D) OpenMP x MPI (so ikj): escalabilidade forte com N=1024 e P=1,2,4,...,nucleos
+     fisicos, e varredura de N com o maior P. Uma thread/processo por nucleo
+     (OMP_PROC_BIND/OMP_PLACES, mpirun --bind-to core, taskset no sequencial).
+     Requer: sudo apt install libopenmpi-dev openmpi-bin   (sem isso, D e pulado)
 
 Cada configuracao gera RODADAS x REPS medicoes (apos 1 execucao de aquecimento
 por processo). A ordem das configuracoes e embaralhada a cada rodada para diluir
@@ -25,6 +29,7 @@ Uso:
     python3 run_experimentos.py                  # protocolo completo
     python3 run_experimentos.py --teste-rapido   # roda em ~1 min para validar o ambiente
     python3 run_experimentos.py --sem-energia
+    python3 run_experimentos.py --so-mpi         # so o experimento D; preserva A-C
 Saida: resultados/*.csv, resultados/ambiente.txt, resultados/ambiente.json, resultados/ocioso.csv
 """
 
@@ -33,6 +38,7 @@ import json
 import os
 import platform
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -42,6 +48,7 @@ BASE = Path(__file__).resolve().parent
 RES = BASE / "resultados"
 SEQ = BASE / "gemm_seq_bench"
 OMP = BASE / "gemm_omp_bench"
+MPI = BASE / "gemm_mpi_bench"
 FLAGS = ["-O3", "-Wall"]
 RAPL = Path(os.environ.get("RAPL_PATH", "/sys/class/powercap/intel-rapl:0"))
 
@@ -53,6 +60,7 @@ SCHEDS = [("static", 0), ("static", 1), ("static", 16), ("dynamic", 1),
           ("dynamic", 16), ("dynamic", 64), ("guided", 0), ("guided", 16)]
 OCIOSO_S = 10         # duracao da medicao de potencia ociosa antes de cada grupo
 PAUSA_S = 2           # pausa entre execucoes (deixa a temperatura assentar)
+TAM_MPI = [512, 1024, 2048]   # varredura de N do experimento D
 
 
 # ------------------------------------------------------------------ hardware
@@ -77,6 +85,7 @@ FISICOS, LOGICOS = topologia()
 THREADS = sorted({t for t in (1, 2, 3, 4, 6, 8, 12, 16, FISICOS, LOGICOS) if t <= LOGICOS})
 NT_FIXO = LOGICOS
 NT_SCHED = sorted({FISICOS, LOGICOS})
+PROCS_MPI = sorted({p for p in (1, 2, 4, 8, 16, 32) if p < FISICOS} | {FISICOS})
 
 
 # --------------------------------------------------------------------- RAPL
@@ -158,13 +167,13 @@ def compilar():
     subprocess.run(["gcc", *FLAGS, "-fopenmp", str(BASE / "gemm_omp_bench.c"), "-o", str(OMP), "-lm"], check=True)
 
 
-def executar(grupo, configs, env, com_energia):
+def executar(grupo, configs, env, com_energia, arq_ocioso="ocioso.csv"):
     """configs: lista de (rotulo, comando). Embaralha a cada rodada."""
     if com_energia:
         p = medir_ocioso(OCIOSO_S)
         print(f"[{grupo}] potencia ociosa: {p:.2f} W", flush=True)
-        novo = not (RES / "ocioso.csv").exists()
-        with open(RES / "ocioso.csv", "a", encoding="utf-8") as f:
+        novo = not (RES / arq_ocioso).exists()
+        with open(RES / arq_ocioso, "a", encoding="utf-8") as f:
             if novo:
                 f.write("grupo,p_ocioso_w\n")
             f.write(f"{grupo},{p:.4f}\n")
@@ -177,12 +186,49 @@ def executar(grupo, configs, env, com_energia):
             time.sleep(PAUSA_S)
 
 
+# ------------------------------------------------------------- D) OpenMP x MPI
+def tem_mpi():
+    return bool(shutil.which("mpicc") and shutil.which("mpirun"))
+
+
+def experimento_mpi(env, com_energia):
+    """Usa arquivos proprios (mpi_*.csv), com a propria base sequencial, para
+    poder rodar sozinho sem misturar com os resultados de A-C."""
+    subprocess.run(["mpicc", *FLAGS, str(BASE / "gemm_mpi_bench.c"), "-o", str(MPI), "-lm"], check=True)
+    for arq in RES.glob("mpi_*"):
+        arq.unlink()
+    seq_csv, omp_csv, mpi_csv = (str(RES / f"mpi_{v}.csv") for v in ("seq", "omp", "mpi"))
+    env = {**env, "GEMM_SO_IKJ": "1", "OMP_PROC_BIND": "close", "OMP_PLACES": "cores"}
+    mpirun = ["mpirun", "--map-by", "core", "--bind-to", "core"]
+    if "RAPL_PATH" in env:
+        mpirun += ["-x", "RAPL_PATH"]
+    cpu0 = str(min(os.sched_getaffinity(0)))
+
+    pmax = max(PROCS_MPI)
+    pontos = {(N_THREADS, p) for p in PROCS_MPI} | {(n, pmax) for n in TAM_MPI}
+    cfg = [(f"seq n={n}", ["taskset", "-c", cpu0, str(SEQ), str(n), str(REPS), seq_csv])
+           for n in sorted({n for n, _ in pontos})]
+    for n, p in sorted(pontos):
+        cfg.append((f"omp n={n} p={p}", [str(OMP), str(n), str(p), str(REPS), omp_csv]))
+        cfg.append((f"mpi n={n} p={p}", [*mpirun, "-n", str(p), str(MPI), str(n), str(p), str(REPS), mpi_csv]))
+
+    versao = (sh(["mpirun", "--version"]).splitlines() or ["n/d"])[0]
+    (RES / "mpi_ambiente.txt").write_text(
+        f"SO: {platform.platform()}\nMPI: {versao}\nNucleos fisicos / logicos: {FISICOS} / {LOGICOS}\n"
+        f"N={N_THREADS}; P={PROCS_MPI}; N variado={TAM_MPI}\n"
+        f"Energia: {'RAPL pacote' if com_energia else 'nao medida'}\n\n{sh(['lscpu'])}", encoding="utf-8")
+    executar("D-mpi", cfg, env, com_energia, "mpi_ocioso.csv")
+
+
 def main():
-    global RODADAS, REPS, N_THREADS, TAM_TAMANHOS, SCHEDS, OCIOSO_S, PAUSA_S, THREADS, NT_SCHED
+    global RODADAS, REPS, N_THREADS, TAM_TAMANHOS, SCHEDS, OCIOSO_S, PAUSA_S, THREADS, NT_SCHED, TAM_MPI
     ap = argparse.ArgumentParser()
     ap.add_argument("--sem-energia", action="store_true", help="nao le o RAPL (energia = nan)")
     ap.add_argument("--teste-rapido", action="store_true", help="protocolo reduzido para validar o ambiente")
+    ap.add_argument("--so-mpi", action="store_true", help="so o experimento D; preserva A-C")
     args = ap.parse_args()
+    if args.so_mpi and not tem_mpi():
+        sys.exit("ERRO: mpicc/mpirun nao encontrados (sudo apt install libopenmpi-dev openmpi-bin)")
     com_energia = not args.sem_energia
     if args.teste_rapido:
         RODADAS, REPS, N_THREADS, TAM_TAMANHOS = 1, 2, 256, [128, 256]
@@ -190,6 +236,7 @@ def main():
         THREADS = sorted({1, FISICOS, LOGICOS})
         NT_SCHED = [LOGICOS]
         OCIOSO_S, PAUSA_S = 3, 0
+        TAM_MPI = [128, 256]
     if com_energia:
         verificar_rapl()
 
@@ -198,11 +245,16 @@ def main():
         env["RAPL_PATH"] = ""          # o C grava nan, sem avisos
 
     RES.mkdir(exist_ok=True)
+    random.seed(42)
+    if args.so_mpi:
+        compilar()
+        experimento_mpi(env, com_energia)
+        print("Concluido.")
+        return
     for f in RES.glob("*.csv"):
         f.unlink()
     compilar()
     registrar_ambiente(com_energia)
-    random.seed(42)
 
     # A) threads
     arq = str(RES / "threads.csv")
@@ -228,6 +280,12 @@ def main():
         for t in sorted({1, NT_FIXO}):
             cfg.append((f"omp n={n} t={t}", [str(OMP), str(n), str(t), str(reps), "static", "0", arq]))
     executar("C-tamanhos", cfg, env, com_energia)
+
+    # D) OpenMP x MPI
+    if tem_mpi():
+        experimento_mpi(env, com_energia)
+    else:
+        print("mpicc/mpirun nao encontrados: experimento D pulado.")
     print("Concluido.")
 
 

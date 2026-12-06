@@ -311,7 +311,70 @@ def tabela_principal(par, seq):
     return out
 
 
-def relatorio(par, seq, ag_sched, tam, tab):
+# ------------------------------------------------------------- D) OpenMP x MPI
+def analise_mpi():
+    """mpi_{seq,omp,mpi}.csv. Energia so aparece se o RAPL foi lido."""
+    if not all((RES / f"mpi_{v}.csv").exists() for v in ("seq", "omp", "mpi")):
+        print("Sem resultados do experimento D (OpenMP x MPI).")
+        return None
+    seq = ler("mpi_seq.csv").groupby("n").tempo_s.median()
+    df = pd.concat([ler("mpi_omp.csv").assign(modelo="OpenMP"),
+                    ler("mpi_mpi.csv").assign(modelo="MPI")], ignore_index=True)
+    ocioso = RES / "mpi_ocioso.csv"   # potencia ociosa da sessao do experimento D
+    p_ocioso = float(pd.read_csv(ocioso).p_ocioso_w.mean()) if ocioso.exists() else float("nan")
+    df["energia_liq_j"] = df.energia_j - p_ocioso * df.tempo_s
+    ag = agrega(df, ["modelo", "n", "threads"])
+    calc = df.groupby(["modelo", "n", "threads"]).tempo_calc_s.median().reset_index(name="calc_mediana")
+    ag = ag.merge(calc, on=["modelo", "n", "threads"]).rename(columns={"threads": "p"})
+    ag["speedup"] = ag.n.map(seq) / ag.tempo_mediana
+    ag["eficiencia"] = ag.speedup / ag.p
+    # mediana(total) - mediana(calculo do processo mais lento); NaN no OpenMP
+    ag["comunicacao"] = (ag.tempo_mediana - ag.calc_mediana).clip(lower=0)
+    ag.to_csv(RES / "resumo_mpi.csv", index=False)
+
+    cor = {"OpenMP": "#2a9d8f", "MPI": "#e76f51"}
+    nbase = int(ag[ag.p == 1].n.iloc[0])   # N da escalabilidade forte
+    metricas = [("tempo_mediana", "Tempo (s) — mediana"), ("speedup", "Speedup vs sequencial"),
+                ("eficiencia", "Eficiência")]
+    if tem_energia(ag):
+        metricas.append(("energia_med", "Energia do pacote (J) — RAPL"))
+    fig, axs = plt.subplots(1, len(metricas), figsize=(5 * len(metricas), 4.2))
+    for ax, (col, rotulo) in zip(axs, metricas):
+        for modelo, c in cor.items():
+            d = ag[(ag.modelo == modelo) & (ag.n == nbase)]
+            ax.plot(d.p, d[col], "o-", color=c, label=modelo)
+            ax.set_xticks(d.p)
+        ax.set(xlabel="Threads / processos", ylabel=rotulo)
+        ax.legend()
+    fig.suptitle(f"OpenMP x MPI — escalabilidade forte (ikj, N={nbase})")
+    fig.tight_layout()
+    salvar(fig, "11_omp_vs_mpi.png")
+
+    m = ag[(ag.modelo == "MPI") & (ag.n == nbase)]
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    x = m.p.astype(str)
+    ax.bar(x, m.calc_mediana, color="#264653", label="cálculo")
+    ax.bar(x, m.comunicacao, bottom=m.calc_mediana, color="#e9c46a", label="comunicação + espera")
+    ax.set(xlabel="Processos", ylabel="Tempo (s)", title=f"Composição do tempo do MPI (N={nbase})")
+    ax.legend()
+    salvar(fig, "12_mpi_calculo_comunicacao.png")
+
+    pmax = ag.p.max()
+    d = ag[ag.p == pmax]
+    fig, axs = plt.subplots(1, 2, figsize=(11, 4.2))
+    for modelo, c in cor.items():
+        e = d[d.modelo == modelo]
+        axs[0].plot(e.n, e.speedup, "o-", color=c, label=modelo)
+    e = d[d.modelo == "MPI"]
+    axs[1].bar(e.n.astype(str), 100 * e.comunicacao / e.tempo_mediana, color="#e9c46a")
+    axs[0].set(xlabel="N", ylabel="Speedup", title=f"Speedup com P={pmax}")
+    axs[0].set_xticks(e.n); axs[0].legend()
+    axs[1].set(xlabel="N", ylabel="% do tempo total", title="Peso da comunicação no MPI")
+    salvar(fig, "13_mpi_tamanhos.png")
+    return ag
+
+
+def relatorio(par, seq, ag_sched, tam, tab, mpi=None):
     L = ["# Resumo dos resultados (gerado por analisar.py)\n"]
     amb = RES / "ambiente.txt"
     if amb.exists():
@@ -344,6 +407,13 @@ def relatorio(par, seq, ag_sched, tam, tab):
     L.append(tam[cols].round(3).to_markdown(index=False))
     L.append(f"\n> `curto` = execução média < {LIMIAR_CURTO_S * 1000:.0f} ms: energia e tempo de CPU "
              "pouco confiáveis (resolução do RAPL e do relógio de CPU).")
+    if mpi is not None:
+        L.append("\n## OpenMP x MPI (ikj; ambiente em mpi_ambiente.txt)\n")
+        cols = ["modelo", "n", "p", "tempo_mediana", "tempo_dp", "speedup", "eficiencia",
+                "calc_mediana", "comunicacao"]
+        if tem_energia(mpi):
+            cols += ["energia_med", "energia_dp", "energia_liq_med"]
+        L.append(mpi[cols].round(4).to_markdown(index=False))
     L.append("\n> Escopo: resultados válidos apenas para os tamanhos e o ambiente acima.")
     (RES / "resumo.md").write_text("\n".join(L), encoding="utf-8")
 
@@ -353,8 +423,9 @@ if __name__ == "__main__":
     ag = analise_sched()
     tam = analise_tamanhos()
     tab = tabela_principal(par, seq)
+    mpi = analise_mpi()
     try:
-        relatorio(par, seq, ag, tam, tab)
+        relatorio(par, seq, ag, tam, tab, mpi)
     except ImportError:
         print("instale 'tabulate' para gerar resumo.md")
     print("Graficos em", GRAF)

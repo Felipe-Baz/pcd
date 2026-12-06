@@ -1,5 +1,6 @@
 /* GEMM sequencial instrumentado (baseline) - Linux.
  * Uso: gemm_seq_bench N REPS [saida.csv]
+ *   GEMM_SO_IKJ=1 mede apenas o kernel ikj (comparacao com MPI)
  * Faz 1 execucao de aquecimento (descartada) e REPS medicoes de cada variante.
  * Metricas por medicao, todas sobre O MESMO trecho (so a multiplicacao):
  *   tempo (parede), tempo de CPU, MFLOPS, utilizacao de CPU e ENERGIA (J) do
@@ -11,6 +12,7 @@
 #define _POSIX_C_SOURCE 199309L
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <math.h>
 
@@ -123,11 +125,13 @@ int main (int argc, char *argv[]) {
   if (ftell(f) == 0) fprintf(f, "versao,n,threads,sched,chunk,rep,tempo_s,cpu_s,mflops,util,energia_j\n");
   double flops = 2.0 * n * (double) n * n;
 
-  gemm_ijk(n, A, B, C1);  /* aquecimento */
+  const char *so = getenv("GEMM_SO_IKJ");
+  int v0 = so && !strcmp(so, "1");   /* primeira variante: 0 = ijk, 1 = ikj */
+  if (!v0) gemm_ijk(n, A, B, C1);  /* aquecimento */
   gemm_ikj(n, A, B, C2);
-  if (!validar(n, C1, C2)) return 2;
+  if (!v0 && !validar(n, C1, C2)) return 2;
 
-  for (int v = 0; v < 2; v++) {
+  for (int v = v0; v < 2; v++) {
     for (int r = 0; r < reps; r++) {
       unsigned long long e0 = 0, e1 = 0;
       int lido = rapl_ok && rapl_ler(&e0);

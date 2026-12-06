@@ -1,5 +1,7 @@
 /* GEMM OpenMP instrumentado - Linux.
- * Uso: gemm_omp_bench N THREADS REPS SCHED CHUNK [saida.csv]
+ * Uso: gemm_omp_bench N THREADS REPS [saida.csv]              (static, chunk padrao)
+ *      gemm_omp_bench N THREADS REPS SCHED CHUNK [saida.csv]
+ *   GEMM_SO_IKJ=1 mede apenas o kernel ikj (comparacao com MPI)
  *   SCHED = static | dynamic | guided ; CHUNK = 0 usa o padrao do OpenMP
  * Faz 1 execucao de aquecimento (descartada) e REPS medicoes de cada variante.
  * Metricas por medicao, todas sobre O MESMO trecho (so a multiplicacao):
@@ -122,14 +124,19 @@ int validar (int n, const double *C1, const double *C2) {
 }
 
 int main (int argc, char *argv[]) {
-  if (argc < 6) {
-    fprintf(stderr, "Uso: %s N THREADS REPS SCHED CHUNK [saida.csv]\n", argv[0]);
+  /* o 4o argumento e SCHED (formato longo) ou o CSV de saida (formato curto) */
+  int longo = argc > 4 && (!strcmp(argv[4], "static") || !strcmp(argv[4], "dynamic") || !strcmp(argv[4], "guided"));
+  if (argc < 4 || (longo && argc < 6)) {
+    fprintf(stderr, "Uso: %s N THREADS REPS [SCHED CHUNK] [saida.csv]\n", argv[0]);
     return 1;
   }
   int n = atoi(argv[1]), threads = atoi(argv[2]), reps = atoi(argv[3]);
-  const char *sched = argv[4];
-  int chunk = atoi(argv[5]);
-  const char *saida = argc > 6 ? argv[6] : "resultados_omp.csv";
+  const char *sched = longo ? argv[4] : "static";
+  int chunk = longo ? atoi(argv[5]) : 0;
+  int pos = longo ? 6 : 4;
+  const char *saida = argc > pos ? argv[pos] : "resultados_omp.csv";
+  const char *so = getenv("GEMM_SO_IKJ");
+  int v0 = so && !strcmp(so, "1");   /* primeira variante: 0 = ijk, 1 = ikj */
 
   omp_sched_t kind = omp_sched_static;
   if (!strcmp(sched, "dynamic")) kind = omp_sched_dynamic;
@@ -153,10 +160,10 @@ int main (int argc, char *argv[]) {
   if (ftell(f) == 0) fprintf(f, "versao,n,threads,sched,chunk,rep,tempo_s,cpu_s,mflops,util,energia_j\n");
   double flops = 2.0 * n * (double) n * n;
 
-  gemm_ijk(n, A, B, C1);  /* aquecimento */
+  if (!v0) gemm_ijk(n, A, B, C1);  /* aquecimento */
   gemm_ikj(n, A, B, C2);
 
-  for (int v = 0; v < 2; v++) {
+  for (int v = v0; v < 2; v++) {
     for (int r = 0; r < reps; r++) {
       unsigned long long e0 = 0, e1 = 0;
       int lido = rapl_ok && rapl_ler(&e0);
@@ -172,7 +179,7 @@ int main (int argc, char *argv[]) {
     }
   }
   fclose(f);
-  int ok = validar(n, C1, R) && validar(n, C2, R);
+  int ok = (v0 || validar(n, C1, R)) && validar(n, C2, R);
   printf("omp n=%d threads=%d sched=%s chunk=%d %s\n", n, threads, sched, chunk, ok ? "ok" : "FALHOU");
   free(A); free(B); free(C1); free(C2); free(R);
   return ok ? 0 : 2;
