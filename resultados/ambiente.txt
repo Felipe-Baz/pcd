@@ -1,10 +1,10 @@
-SO: Linux-7.0.0-38-generic-x86_64-with-glibc2.39
-Python: 3.12.3
-Compilador: gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+SO: Linux-7.0.0-44-generic-x86_64-desconhecido-with-glibc2.43
+Python: 3.14.4
+Compilador: gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
 Flags: -O3 -Wall -fopenmp
-CPU: x86_64
+CPU: desconhecido
 Nucleos fisicos / logicos: 2 / 4
-Memoria: 7.5 GiB
+Memoria: 7.0 GiB
 Governor de frequencia: powersave
 Fonte AC conectada (1=sim): 1
 Energia: RAPL pacote em /sys/class/powercap/intel-rapl:0
